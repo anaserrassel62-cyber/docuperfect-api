@@ -10,10 +10,11 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_PDF_PAGES = 20
 MAX_DETECT_SIDE = 900
+PDF_RENDER_DPI = 300  # Render PDF pages at print-friendly resolution
 
 app = FastAPI(title="DocuPerfect HD Correction API", version=APP_VERSION)
 app.add_middleware(
@@ -125,133 +126,3 @@ def detect_document_quad(image: np.ndarray):
     # Heuristic confidence, not a machine-learning probability.
     confidence = min(0.98, max(0.40, 0.50 + area_ratio * 0.35))
     if method.endswith("fallback"):
-        confidence = min(confidence, 0.58)
-    return quad, confidence, method
-
-
-def warp_document(image: np.ndarray, quad: np.ndarray) -> np.ndarray:
-    tl, tr, br, bl = quad
-    width = int(round(max(np.linalg.norm(br - bl), np.linalg.norm(tr - tl))))
-    height = int(round(max(np.linalg.norm(bl - tl), np.linalg.norm(br - tr))))
-    width = max(2, min(width, 6000))
-    height = max(2, min(height, 8500))
-
-    src = np.array([tl, tr, br, bl], dtype=np.float32)
-    dst = np.array(
-        [[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]],
-        dtype=np.float32,
-    )
-    matrix = cv2.getPerspectiveTransform(src, dst)
-    result = cv2.warpPerspective(
-        image, matrix, (width, height),
-        flags=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_REPLICATE,
-    )
-    return result
-
-
-def gentle_enhance(image: np.ndarray, mode: str = "natural") -> np.ndarray:
-    # Keep source colors and all document marks. Avoid binarization and OCR rewriting.
-    if mode == "none":
-        return image
-    lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
-    l, a, b = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=1.25 if mode == "natural" else 1.55, tileGridSize=(8, 8))
-    l2 = clahe.apply(l)
-    merged = cv2.merge((l2, a, b))
-    enhanced = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
-    # Very mild unsharp mask, preserving colored stamps and handwriting.
-    blur = cv2.GaussianBlur(enhanced, (0, 0), 0.7)
-    enhanced = cv2.addWeighted(enhanced, 1.12, blur, -0.12, 0)
-    return enhanced
-
-
-def process_page(image: np.ndarray, enhance: str, upscale: bool):
-    quad, confidence, method = detect_document_quad(image)
-    if quad is None:
-        # Do not crop or distort a page when detection is uncertain.
-        output = image.copy()
-        detected = False
-        method = "original-preserved"
-    else:
-        output = warp_document(image, quad)
-        detected = True
-
-    output = gentle_enhance(output, enhance)
-    if upscale:
-        h, w = output.shape[:2]
-        if max(h, w) < 5000:
-            output = cv2.resize(output, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
-    meta = {
-        "detected": detected,
-        "confidence": round(float(confidence), 2),
-        "method": method,
-        "width": int(output.shape[1]),
-        "height": int(output.shape[0]),
-    }
-    return output, meta
-
-
-def image_to_png_bytes(image: np.ndarray) -> bytes:
-    ok, encoded = cv2.imencode(".png", image, [cv2.IMWRITE_PNG_COMPRESSION, 3])
-    if not ok:
-        raise RuntimeError("Could not encode corrected page")
-    return encoded.tobytes()
-
-
-@app.post("/api/correct")
-async def correct_document(
-    file: UploadFile = File(...),
-    enhance: str = Form("natural"),
-    upscale: bool = Form(False),
-):
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="The uploaded file is empty")
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Maximum upload size is 20 MB")
-    name = file.filename or "document"
-    is_pdf = name.lower().endswith(".pdf") or file.content_type == "application/pdf"
-
-    pages: List[np.ndarray] = []
-    if is_pdf:
-        try:
-            pdf = fitz.open(stream=data, filetype="pdf")
-        except Exception:
-            raise HTTPException(status_code=400, detail="Could not open this PDF")
-        if pdf.page_count > MAX_PDF_PAGES:
-            raise HTTPException(status_code=413, detail=f"PDF is limited to {MAX_PDF_PAGES} pages per request")
-        for page in pdf:
-            pix = page.get_pixmap(matrix=fitz.Matrix(1.6, 1.6), alpha=False)
-            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-            if pix.n == 4:
-                arr = cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
-            else:
-                arr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
-            pages.append(arr)
-        pdf.close()
-    else:
-        arr = np.frombuffer(data, dtype=np.uint8)
-        image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if image is None:
-            raise HTTPException(status_code=400, detail="Unsupported or damaged image file")
-        pages = [image]
-
-    out_buffer = io.BytesIO()
-    metadata = []
-    safe_base = os.path.splitext(os.path.basename(name))[0] or "document"
-    with zipfile.ZipFile(out_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-        for index, page in enumerate(pages, start=1):
-            result, meta = process_page(page, enhance if enhance in {"natural", "document", "none"} else "natural", upscale)
-            meta["page"] = index
-            metadata.append(meta)
-            zf.writestr(f"{safe_base}_corrected_page_{index:03d}.png", image_to_png_bytes(result))
-        zf.writestr("processing_report.json", __import__("json").dumps(metadata, ensure_ascii=False, indent=2))
-
-    out_buffer.seek(0)
-    headers = {"X-DocuPerfect-Pages": str(len(pages))}
-    return StreamingResponse(
-        out_buffer,
-        media_type="application/zip",
-        headers={**headers, "Content-Disposition": f'attachment; filename="{safe_base}_corrected.zip"'},
-    )
